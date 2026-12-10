@@ -1,0 +1,341 @@
+
+#!/usr/bin/env python
+# coding: utf-8
+
+# ==========================================
+# 1. Imports
+# ==========================================
+
+import os
+import json
+import math
+import torch
+import whisper
+import gc
+
+from pydub import AudioSegment
+
+
+# ==========================================
+# 2. Define paths
+# ==========================================
+
+base_path = "/content/drive/MyDrive/ArabicVideoSummariser"
+
+# Input WAV file
+audio_folder = os.path.join(base_path, "audio")
+audio_filename = "podcast.wav"
+audio_path = os.path.join(audio_folder, audio_filename)
+
+# Output folder
+transcripts_path = os.path.join(base_path, "transcripts")
+os.makedirs(transcripts_path, exist_ok=True)
+
+# Output filenames
+audio_name = os.path.splitext(audio_filename)[0]
+
+transcript_path = os.path.join(
+    transcripts_path, f"{audio_name}_ar.txt"
+)
+
+transcription_json_path = os.path.join(
+    transcripts_path, f"{audio_name}_ar.json"
+)
+
+en_txt_path = os.path.join(
+    transcripts_path, f"{audio_name}_en.txt"
+)
+
+en_json_path = os.path.join(
+    transcripts_path, f"{audio_name}_en.json"
+)
+
+# Check input file
+if not os.path.exists(audio_path):
+    raise FileNotFoundError(f"WAV file not found: {audio_path}")
+
+print("🎵 Input audio:", audio_filename)
+
+
+# ==========================================
+# 3. Load and prepare audio
+# ==========================================
+
+audio = AudioSegment.from_wav(audio_path)
+
+# Whisper audio format
+audio = audio.set_frame_rate(16000).set_channels(1)
+
+chunk_length_ms = 30 * 1000  # 30 seconds
+
+total_chunks = math.ceil(len(audio) / chunk_length_ms)
+
+print(f"🔊 Audio duration: {len(audio) / 1000:.1f}s")
+print(f"📦 Total audio chunks: {total_chunks}")
+
+
+# ==========================================
+# 4. Load Whisper Large model
+# ==========================================
+
+torch.cuda.empty_cache()
+gc.collect()
+
+model = whisper.load_model(
+    "large",
+    device="cuda",
+    in_memory=True
+)
+
+results_ar = []
+results_en = []
+
+
+# ==========================================
+# 5. Transcribe Arabic and translate English
+# ==========================================
+
+for i in range(total_chunks):
+
+    start_ms = i * chunk_length_ms
+    end_ms = min((i + 1) * chunk_length_ms, len(audio))
+
+    chunk = audio[start_ms:end_ms]
+
+    chunk_file = f"/content/chunk_{i}.wav"
+
+    chunk.export(chunk_file, format="wav")
+
+    offset_seconds = start_ms / 1000
+
+    print(
+        f"⏱️ Processing chunk {i+1}/{total_chunks} "
+        f"({start_ms/1000:.1f}s - {end_ms/1000:.1f}s)"
+    )
+
+    # --------------------------------------
+    # Arabic transcription
+    # --------------------------------------
+
+    result_ar = model.transcribe(
+        chunk_file,
+        language="ar",
+        task="transcribe",
+        verbose=False,
+        fp16=False
+    )
+
+    for segment in result_ar["segments"]:
+
+        segment["start"] += offset_seconds
+        segment["end"] += offset_seconds
+
+        results_ar.append(segment)
+
+    # --------------------------------------
+    # English translation
+    # --------------------------------------
+
+    result_en = model.transcribe(
+        chunk_file,
+        language="ar",
+        task="translate",
+        verbose=False,
+        fp16=False
+    )
+
+    for segment in result_en["segments"]:
+
+        segment["start"] += offset_seconds
+        segment["end"] += offset_seconds
+
+        results_en.append(segment)
+
+    # Remove temporary chunk
+    if os.path.exists(chunk_file):
+        os.remove(chunk_file)
+
+
+print("\n✅ Whisper transcription completed")
+
+
+# ==========================================
+# 6. Split transcript into segments
+#    Maximum 10 characters per segment
+# ==========================================
+
+MAX_CHARACTERS = 150
+
+
+def split_segments(segments, max_chars=10):
+
+    split_results = []
+
+    for segment in segments:
+
+        text = segment["text"].strip()
+
+        if not text:
+            continue
+
+        start_time = segment["start"]
+        end_time = segment["end"]
+
+        duration = end_time - start_time
+
+        # Split text into chunks of maximum max_chars
+        text_chunks = [
+            text[i:i + max_chars]
+            for i in range(0, len(text), max_chars)
+        ]
+
+        total_characters = len(text)
+
+        current_position = 0
+
+        for chunk_index, text_chunk in enumerate(text_chunks):
+
+            chunk_characters = len(text_chunk)
+
+            # Calculate proportional timestamps
+            chunk_start = (
+                start_time
+                + duration * current_position / total_characters
+            )
+
+            current_position += chunk_characters
+
+            chunk_end = (
+                start_time
+                + duration * current_position / total_characters
+            )
+
+            # Ensure final segment ends at original end time
+            if chunk_index == len(text_chunks) - 1:
+                chunk_end = end_time
+
+            split_results.append({
+                "start": round(chunk_start, 3),
+                "end": round(chunk_end, 3),
+                "text": text_chunk
+            })
+
+    return split_results
+
+
+# Apply segmentation to Arabic and English
+results_ar = split_segments(
+    results_ar,
+    MAX_CHARACTERS
+)
+
+results_en = split_segments(
+    results_en,
+    MAX_CHARACTERS
+)
+
+print(f"🔹 Arabic segments: {len(results_ar)}")
+print(f"🔹 English segments: {len(results_en)}")
+
+
+# ==========================================
+# 7. Save Arabic transcription
+# ==========================================
+
+# Plain text
+with open(transcript_path, "w", encoding="utf-8") as f:
+
+    f.write("".join([seg["text"] for seg in results_ar]))
+
+
+# Time-coded transcript
+ar_timecode_path = transcript_path.replace(
+    ".txt", "_with_timecodes.txt"
+)
+
+with open(ar_timecode_path, "w", encoding="utf-8") as f:
+
+    for seg in results_ar:
+
+        f.write(
+            f"[{seg['start']:.3f} - {seg['end']:.3f}] "
+            f"{seg['text']}\n"
+        )
+
+
+# Arabic JSON
+with open(transcription_json_path, "w", encoding="utf-8") as f:
+
+    json.dump(
+        {"segments": results_ar},
+        f,
+        ensure_ascii=False,
+        indent=2
+    )
+
+
+# ==========================================
+# 8. Save English translation
+# ==========================================
+
+# Plain text
+with open(en_txt_path, "w", encoding="utf-8") as f:
+
+    f.write("".join([seg["text"] for seg in results_en]))
+
+
+# Time-coded transcript
+en_timecode_path = en_txt_path.replace(
+    ".txt", "_with_timecodes.txt"
+)
+
+with open(en_timecode_path, "w", encoding="utf-8") as f:
+
+    for seg in results_en:
+
+        f.write(
+            f"[{seg['start']:.3f} - {seg['end']:.3f}] "
+            f"{seg['text']}\n"
+        )
+
+
+# English JSON
+with open(en_json_path, "w", encoding="utf-8") as f:
+
+    json.dump(
+        {"segments": results_en},
+        f,
+        ensure_ascii=False,
+        indent=2
+    )
+
+
+# ==========================================
+# 9. Cleanup
+# ==========================================
+
+del model
+
+torch.cuda.empty_cache()
+gc.collect()
+
+
+# ==========================================
+# 10. Completion message
+# ==========================================
+
+print("\n====================================")
+print("✅ PODCAST TRANSCRIPTION COMPLETED")
+print("====================================")
+
+print("\n📄 Generated files:")
+
+print("Arabic TXT:", transcript_path)
+print("Arabic timecodes:", ar_timecode_path)
+print("Arabic JSON:", transcription_json_path)
+
+print("English TXT:", en_txt_path)
+print("English timecodes:", en_timecode_path)
+print("English JSON:", en_json_path)
+
+print("\nMaximum characters per segment:", MAX_CHARACTERS)
